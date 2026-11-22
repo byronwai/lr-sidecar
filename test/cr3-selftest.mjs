@@ -4,7 +4,7 @@ import { parseCR3 } from '../public/formats/cr3.js';
 import { relativeWhiteBalance } from '../public/formats/wb.js';
 import { detectMaskAlignment } from '../public/render/mask-alignment.js';
 
-if (!process.argv[2]) throw new Error('Usage: node test/cr3-selftest.mjs <R50 sample.cr3>');
+if (!process.argv[2]) throw new Error('Usage: node test/cr3-selftest.mjs <Canon sample.cr3>');
 const bytes = await readFile(process.argv[2]), raw = parseCR3(bytes);
 const movie = raw.boxes.find(b => b.type === 'moov');
 assert.deepEqual(raw.boxes.map(b => b.type), ['ftyp', 'moov', 'uuid', 'uuid', 'free', 'mdat']);
@@ -88,4 +88,4 @@ for (const [version, index] of [[16,71], [17,71], [32,85], [33,85], [34,105], [6
   assert.equal(shot.kelvin, 4200);
   assert.deepEqual(shot.rawLevels, [1600,1000,1000,1800]);
 }
-console.log('PASS · Canon R50 boxes, tracks, previews, EXIF, WB, lens flags, fallback and bounds');
+console.log('PASS · Canon CR3 boxes, tracks, previews, EXIF, WB, lens flags, fallback and bounds');

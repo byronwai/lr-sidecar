@@ -6,7 +6,7 @@ import { connect } from './cdp.mjs';
 import { decode } from './seek-sheet.mjs';
 
 const [sample, out] = process.argv.slice(2);
-if (!sample || !out) throw new Error('Usage: node test/cr3-browser.mjs <R50 sample.cr3> <external contact sheet directory>');
+if (!sample || !out) throw new Error('Usage: node test/cr3-browser.mjs <Canon sample.cr3> <external contact sheet directory>');
 const outputDir = await realpath(out);
 const repo = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const location = relative(repo, outputDir);
