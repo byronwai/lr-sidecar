@@ -276,9 +276,9 @@ function buildGroups(){
       parameters:lines
     });
   });
-  // Split parametric masks while the stack stays readable. Past MAX_SPLIT_PASSES
-  // slices, fold consecutive parametric corrections back into one pass.
-  if(groups.length<=MAX_SPLIT_PASSES)return groups;
+  // Show every mask individually when there are 8 or fewer masks. Past
+  // MAX_SPLIT_MASKS masks, fold consecutive parametric corrections into one pass.
+  if(state.settings.corrections.length<=MAX_SPLIT_MASKS)return groups;
   return groups.reduce((merged,g)=>{
     const last=merged.at(-1);
     if(g.kind==='parametric'&&last?.kind==='parametric'){
@@ -290,7 +290,7 @@ function buildGroups(){
     return merged;
   },[]);
 }
-const MAX_SPLIT_PASSES=8;
+const MAX_SPLIT_MASKS=8;
 function validateBindings(){
   if(!state.settings)return [];
   const ids=new Set((state.acr?.records||[]).filter(r=>r.kind==='raster').map(r=>r.id));

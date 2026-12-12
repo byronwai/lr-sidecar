@@ -6,12 +6,15 @@ import {
   maskShader,
   copyShader,
   blurShader,
+  glowExtractShader,
+  glowStreakShader,
   adjustmentUniforms,
   calibrationUniforms,
   curveLUT,
   bands
 } from './passes.js';
 import { relativeWhiteBalance } from '../formats/wb.js';
+import { warpPosition } from './mask-alignment.js';
 const num=(o,k,d=0)=>Number(o[k]??d);
 const numbers=s=>String(s??'').trim().split(/[,\s]+/).map(Number);
 const clamp=x=>Math.max(0,Math.min(1,x));
@@ -38,6 +41,8 @@ export class Pipeline {
     this.mask=this.program(maskShader);
     this.copy=this.program(copyShader);
     this.blur=this.program(blurShader);
+    this.glowExtract=this.program(glowExtractShader);
+    this.glowStreak=this.program(glowStreakShader);
     this.input=this.texture(bitmap);
     this.zero=this.texture(new Uint8Array([0,0,0,255]),1,1);
     this.white=this.texture(new Uint8Array([255,255,255,255]),1,1);
@@ -172,16 +177,83 @@ export class Pipeline {
     const {mode,data}=curveLUT(settings,local);
     return {mode,texture:data?this.texture(data,1024,1):this.white};
   }
-  drawAdjustments(program,target,values,textures){
+  glowAxis(directionDeg,orientation=1){
+    const rad=directionDeg*Math.PI/180,ox=Math.cos(rad),oy=Math.sin(rad);
+    const inv={
+      1:[ox,oy],2:[-ox,oy],3:[-ox,-oy],4:[ox,-oy],
+      5:[oy,ox],6:[oy,-ox],7:[-oy,-ox],8:[-oy,ox]
+    };
+    return inv[orientation]||inv[1];
+  }
+  buildGlow(source,glowSpec,orientation=1){
+    const range=num(glowSpec,'GlowRange',50),
+    warmth=num(glowSpec,'GlowWarmth',0),
+    spread=num(glowSpec,'GlowSpread',50),
+    style=num(glowSpec,'GlowStyle',0),
+    direction=num(glowSpec,'GlowDirection',0),
+    softness=num(glowSpec,'GlowDirectionalSoftness',50);
+    const maxEdge=512;
+    const scale=Math.min(1,maxEdge/Math.max(this.width,this.height));
+    const gw=Math.max(1,Math.round(this.width*scale)),
+    gh=Math.max(1,Math.round(this.height*scale));
+    let a=this.target(gw,gh),b=this.target(gw,gh);
+    try{
+      this.draw(this.glowExtract,a,{range,warmth},{image:source});
+      const stepBlur=(dx,dy)=>{
+        this.draw(this.blur,b,{direction:[dx/gw,dy/gh]},{image:a.texture});
+        const tmp=a;a=b;b=tmp;
+      };
+      if(style===4){
+        const [dx,dy]=this.glowAxis(direction,orientation);
+        const px=-dy,py=dx;
+        const spreadFrac=.08+.52*clamp(spread/100);
+        const spreadPx=spreadFrac*Math.max(gw,gh);
+        const softRadius=(.001+.007*clamp(softness/100))*Math.max(gw,gh);
+        // Pass 1: fine exponential streak so small point lights become continuous ribbons.
+        const fineStep=Math.max(1,spreadPx/100);
+        this.draw(this.glowStreak,b,{stepDir:[dx*fineStep/gw,dy*fineStep/gh],decay:7.5,gain:2.35},{image:a.texture});
+        let tmp=a;a=b;b=tmp;
+        // Pass 2: wide exponential streak extending across the frame.
+        const wideStep=Math.max(2,spreadPx/20);
+        this.draw(this.glowStreak,b,{stepDir:[dx*wideStep/gw,dy*wideStep/gh],decay:7.2,gain:2.15},{image:a.texture});
+        tmp=a;a=b;b=tmp;
+        // Subtle perpendicular feathering.
+        for(const s of [1,2]){
+          const step=s*softRadius/3;
+          stepBlur(px*step,py*step);
+        }
+      }else{
+        const radius=(.015+.10*clamp(spread/100))*Math.max(gw,gh);
+        for(const s of [1,2,4,8]){
+          const step=s*radius/15;
+          stepBlur(step,0);
+          stepBlur(0,step);
+        }
+      }
+      this.release(b);
+      b=null;
+      return {target:a,strength:style===4?1.22:.95};
+    }catch(err){
+      this.release(a);
+      if(b)this.release(b);
+      throw err;
+    }
+  }
+  drawAdjustments(program,target,values,textures,glowSpec=null,orientation=1){
     const [,clarity,texture]=values.detail;
-    if(values.glow)values.glowStep=[1/this.width,1/this.height];
-    if(!texture&&!clarity)return this.draw(program,target,values,textures);
+    const hasGlow=!!values.glow;
+    if(!texture&&!clarity&&!hasGlow)return this.draw(program,target,values,textures);
     let source=textures.image;
     let width=source===this.input?this.previewWidth:this.width;
     let height=source===this.input?this.previewHeight:this.height;
-    let level=null;
+    let level=null,glowBuilt=null;
     const blurs=[];
     try{
+      if(hasGlow){
+        glowBuilt=this.buildGlow(textures.image,glowSpec||{},orientation);
+        textures.glowBlur=glowBuilt.target.texture;
+        values.glowStrength=glowBuilt.strength;
+      }
       for(const [active,name,edge] of [[texture,'fineBlur',1024],[clarity,'broadBlur',160]]){
         if(!active)continue;
         // Each bilinear 2:1 reduction averages the previous level's footprint.
@@ -205,11 +277,12 @@ export class Pipeline {
       }
       this.draw(program,target,values,textures);
     }finally{
+      if(glowBuilt)this.release(glowBuilt.target);
       if(level)this.release(level);
       for(const blur of blurs)this.release(blur);
     }
   }
-  globals(source,g,asShot){
+  globals(source,g,asShot,orientation=1){
     const out=this.target(),
     curve=this.curve(g),
     grade=(hue,sat,l,lumStops=1)=>[num(g,hue)/360,num(g,sat)/100,num(g,l)*lumStops/100,0];
@@ -230,7 +303,7 @@ export class Pipeline {
     },{
       image:source,
       curve:curve.texture
-    });
+    },g,orientation);
     return out;
   }
   luminanceLUT(globals){
@@ -378,7 +451,7 @@ export class Pipeline {
     }
     return this.texture(c);
   }
-  correction(source,c,mask){
+  correction(source,c,mask,globals=null,orientation=1){
     const out=this.target(),
     curve=this.curve(c,true);
     this.drawAdjustments(this.local,out,{
@@ -391,10 +464,30 @@ export class Pipeline {
       image:source,
       curve:curve.texture,
       mask:mask.texture
-    });
+    },globals,orientation);
     return out;
   }
-  patch(source,area,records){
+  patchRemap(area){
+    const channels=[0,1,2].map(c=>area[`pm_remap_info_${c}`]!=null?numbers(area[`pm_remap_info_${c}`]):null);
+    if(channels.some(v=>!v||v.length<2||v.some(x=>!Number.isFinite(x)))){
+      return {hasRemap:false,remapGamma:1,remapSpan:[1,1,1],remapOffset:[0,0,0]};
+    }
+    const black=Number.isFinite(Number(area.pm_black_level))?Number(area.pm_black_level)/65535:0;
+    const gammaType=num(area,'pm_gamma_type',0);
+    // Adobe ACR stores gamma-compressed raw values in a linear JXL tile when pm_gamma_type=1.
+    // jsquash-jxl applies sRGB encoding on decode, so linearize() undoes sRGB and pow(..., 2.2) undoes pm_gamma_type=1.
+    const remapGamma=gammaType===1?2.2:1;
+    const remapSpan=[],remapOffset=[];
+    for(const ch of channels){
+      const [inMin,inMax,outMin=0,outMax=1]=ch;
+      const outSpan=Math.abs(outMax-outMin)>1e-9?outMax-outMin:1;
+      const span=(inMax-inMin)/outSpan;
+      remapSpan.push(span);
+      remapOffset.push(inMin-black-outMin*span);
+    }
+    return {hasRemap:true,remapGamma,remapSpan,remapOffset};
+  }
+  patch(source,area,records,lensDistort=null){
     const patch=records.get(String(area.pm_patch).toUpperCase()),
     mask=records.get(String(area.pm_patch_mask).toUpperCase());
     if(!patch||!mask)throw new Error(`Missing Remove patch or blend mask: ${area.pm_patch}`);
@@ -406,12 +499,19 @@ export class Pipeline {
     if(w<=0||h<=0)throw new Error('Invalid Remove image bounds');
     const rect=[(num(area,'pm_target_left')-left)/w,(num(area,'pm_target_top')-top)/h,(num(area,'pm_target_right')-num(area,
     'pm_target_left'))/w,(num(area,'pm_target_bottom')-num(area,'pm_target_top'))/h];
-    const stats=this.matchPatch(source,patch,mask,rect),
+    const remap=this.patchRemap(area),
+    stats=this.matchPatch(source,patch,mask,rect,remap,lensDistort),
     out=this.target();
     this.draw(this.remove,out,{
       rect,
       ...stats,
-      opacity:num(area,'Opacity',1)
+      opacity:num(area,'Opacity',1),
+      warpRaster:!!lensDistort,
+      lensDistort:lensDistort||[1,0,0,0],
+      imageSize:[this.width,this.height],
+      remapGamma:remap.remapGamma,
+      remapSpan:remap.remapSpan,
+      remapOffset:remap.remapOffset
     },{
       image:source,
       patchImage:patch.texture,
@@ -420,59 +520,65 @@ export class Pipeline {
     return {
       out,
       rect,
-      stats
+      stats,
+      remap
     };
   }
-  matchPatch(source,patch,mask,rect){
-    // Fit channel moments in linear light using the surrounding, unpainted patch pixels.
-    const t=this.target(192,128);
+  matchPatch(source,patch,mask,rect,remap,lensDistort=null){
+    // Fit positive per-channel linear gain on the feathered mask edge (avoiding smeared outer border pixels).
+    const sw=Math.min(768,this.width),
+    sh=Math.max(1,Math.round(sw*this.height/this.width));
+    const t=this.target(sw,sh);
     this.draw(this.copy,t,{}, {
       image:source
     });
     const dst=this.pixels(t);
     this.release(t);
-    const sums=[new Float64Array(3),new Float64Array(3)],
-    squares=[new Float64Array(3),new Float64Array(3)];
-    let count=0;
     const lin=x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4;
-    for(let y=0;y<patch.height;y+=Math.max(1,Math.floor(patch.height/100)))for(let x=0;x<patch.width;x+=Math.max(1,
-    Math.floor(patch.width/180))){
-      const mx=Math.min(mask.width-1,Math.floor(x/patch.width*mask.width)),
-      my=Math.min(mask.height-1,Math.floor(y/patch.height*mask.height));
-      if(mask.data[(my*mask.width+mx)*4]>80)continue;
-      const u=rect[0]+x/patch.width*rect[2],
-      v=rect[1]+y/patch.height*rect[3];
-      if(u<0||u>=1||v<0||v>=1)continue;
-      const dp=(Math.floor(v*128)*192+Math.floor(u*192))*4,
-      pp=(y*patch.width+x)*4;
+    const decodeRaw=(val,c)=>{
+      let v=lin(val/255);
+      if(remap.remapGamma!==1)v=v>0?v**remap.remapGamma:0;
+      return Math.max(0,v*remap.remapSpan[c]+remap.remapOffset[c]);
+    };
+    const margin=.08;
+    const ix0=Math.max(0,Math.floor((rect[0]-margin)*sw)),
+    ix1=Math.min(sw-1,Math.ceil((rect[0]+rect[2]+margin)*sw)),
+    iy0=Math.max(0,Math.floor((rect[1]-margin)*sh)),
+    iy1=Math.min(sh-1,Math.ceil((rect[1]+rect[3]+margin)*sh));
+    const accum=()=>({dot:new Float64Array(3),sq:new Float64Array(3),count:0});
+    const edge=accum(),border=accum();
+    for(let iy=iy0;iy<=iy1;iy++)for(let ix=ix0;ix<=ix1;ix++){
+      const u=(ix+.5)/sw,v=(iy+.5)/sh;
+      const [uw,vw]=lensDistort?warpPosition(u,v,this.width,this.height,lensDistort):[u,v];
+      const pu=(uw-rect[0])/rect[2],pv=(vw-rect[1])/rect[3];
+      if(pu<0||pu>=1||pv<0||pv>=1)continue;
+      const mx=Math.min(mask.width-1,Math.floor(pu*mask.width)),
+      my=Math.min(mask.height-1,Math.floor(pv*mask.height)),
+      mv=mask.data[(my*mask.width+mx)*4];
+      const isEdge=mv>5&&mv<180,isBorder=mv<=80;
+      if(!isEdge&&!isBorder)continue;
+      const px=Math.min(patch.width-1,Math.floor(pu*patch.width)),
+      py=Math.min(patch.height-1,Math.floor(pv*patch.height)),
+      pp=(py*patch.width+px)*4,
+      dp=(iy*sw+ix)*4;
+      const bucket=isEdge?edge:border;
       for(let c=0;c<3;c++){
-        const a=lin(patch.data[pp+c]/255),
+        const a=decodeRaw(patch.data[pp+c],c),
         b=lin(dst.data[dp+c]/255);
-        sums[0][c]+=a;
-        sums[1][c]+=b;
-        squares[0][c]+=a*a;
-        squares[1][c]+=b*b;
+        bucket.dot[c]+=a*b;
+        bucket.sq[c]+=a*a;
       }
-      count++;
+      bucket.count++;
     }
-    if(count<32)return {
+    const chosen=edge.count>=48?edge:border;
+    if(chosen.count<16)return {
       gain:[1,1,1],
       bias:[0,0,0]
     };
-    const gain=[],
-    bias=[];
-    for(let c=0;c<3;c++){
-      const a=sums[0][c]/count,
-      b=sums[1][c]/count,
-      sa=Math.sqrt(Math.max(1e-6,squares[0][c]/count-a*a)),
-      sb=Math.sqrt(Math.max(1e-6,squares[1][c]/count-b*b)),
-      g=Math.max(.25,Math.min(4,sb/sa));
-      gain.push(g);
-      bias.push(b-a*g);
-    }
+    const gain=[0,1,2].map(c=>Math.max(.1,Math.min(24,chosen.dot[c]/Math.max(1e-9,chosen.sq[c]))));
     return {
       gain,
-      bias
+      bias:[0,0,0]
     };
   }
   dispose(){

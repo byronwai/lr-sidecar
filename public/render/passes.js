@@ -20,7 +20,8 @@ uniform vec3 whiteBalance;
 uniform bool displayReferred;
 uniform sampler2D fineBlur;
 uniform sampler2D broadBlur;
-uniform vec2 glowStep;
+uniform sampler2D glowBlur;
+uniform float glowStrength;
 uniform sampler2D curve;
 uniform int curveMode; // 0 identity, 1 master only, 2 master and RGB channels
 uniform float glow;
@@ -55,12 +56,8 @@ vec3 adjust(vec3 src){
   }
   c*=exp2(stops);
   if(glow!=0.){
-    vec3 bloom=vec3(0);
-    for(int i=0;i<8;i++){
-      float a=float(i)*.785398;
-      bloom+=texture(image,uv+vec2(cos(a),sin(a))*glowStep*14.).rgb/8.;
-    }
-    c+=linearize(bloom)*glow*.12*smoothstep(.15,.9,lum(bloom));
+    vec3 bloom=linearize(texture(glowBlur,uv).rgb);
+    c+=bloom*glow*glowStrength;
   }
   c=encode(max(c,vec3(0)));c=mix(vec3(lum(c)),c,1.+color.w);
 #ifdef GLOBAL_ADJUST
@@ -104,7 +101,8 @@ vec3 grade(vec3 c,vec4 g,float w){
   vec3 chroma=tint*y/max(lum(tint),1e-5)-vec3(y);
   vec3 room=mix(vec3(y)/max(-chroma,vec3(1e-5)),vec3(1.-y)/max(chroma,vec3(1e-5)),step(vec3(0),chroma));
   vec3 target=vec3(y)+chroma*min(1.,min(room.r,min(room.g,room.b)));
-  return encode(mix(source,target,clamp(g.y*w,0.,1.))*exp2(g.z*w));
+  float sat=g.y>0.?pow(clamp(g.y,0.,1.),.58):0.;
+  return encode(mix(source,target,clamp(sat*w,0.,1.))*exp2(g.z*w));
 }
 void main(){vec3 c=adjust(texture(image,uv).rgb);vec3 h=hsv(c);vec3 delta=vec3(0);float total=0.;float centers[8]=float[8](0.,.08333,.16667,.33333,.5,.66667,.75,.83333);
 for(int i=0;i<8;i++){float d=abs(h.x-centers[i]);d=min(d,1.-d);float w=exp(-pow(d/.075,2.))*smoothstep(.02,.2,h.y);delta+=hsl[i]*w;total+=w;}
@@ -137,7 +135,25 @@ void main(){
 }`;
 export const removeShader = header + `
 uniform sampler2D patchImage;uniform sampler2D mask;uniform vec4 rect;uniform vec3 gain;uniform vec3 bias;uniform float opacity;
-void main(){vec3 c=texture(image,uv).rgb;vec2 p=(uv-rect.xy)/rect.zw;float inside=step(0.,p.x)*step(p.x,1.)*step(0.,p.y)*step(p.y,1.);vec3 fill=encode(max(vec3(0),linearize(texture(patchImage,p).rgb)*gain+bias));frag=vec4(mix(c,fill,texture(mask,p).r*inside*opacity),1.);}`;
+uniform bool warpRaster;uniform vec4 lensDistort;uniform vec2 imageSize;
+uniform float remapGamma;uniform vec3 remapSpan;uniform vec3 remapOffset;
+void main(){
+  vec3 c=texture(image,uv).rgb;
+  vec2 position=uv;
+  if(warpRaster){
+    vec2 d=(position-.5)*imageSize;
+    float r2=dot(d,d)/dot(imageSize*.5,imageSize*.5);
+    float f=lensDistort.x+r2*(lensDistort.y+r2*(lensDistort.z+r2*lensDistort.w));
+    position=.5+(position-.5)*f;
+  }
+  vec2 p=(position-rect.xy)/rect.zw;
+  float inside=step(0.,p.x)*step(p.x,1.)*step(0.,p.y)*step(p.y,1.);
+  vec3 raw=linearize(texture(patchImage,p).rgb);
+  if(remapGamma!=1.)raw=pow(max(raw,vec3(0)),vec3(remapGamma));
+  raw=max(vec3(0),raw*remapSpan+remapOffset);
+  vec3 fill=encode(max(vec3(0),raw*gain+bias));
+  frag=vec4(mix(c,fill,texture(mask,p).r*inside*opacity),1.);
+}`;
 export const maskShader = header + `
 uniform sampler2D previous;uniform sampler2D raster;uniform sampler2D lumEq;
 uniform int kind;uniform int blendMode;uniform bool first;uniform bool inverted;uniform bool flipped;
@@ -191,6 +207,37 @@ void main(){
   color+=4.*(texture(image,uv-direction).rgb+texture(image,uv+direction).rgb);
   color+=texture(image,uv-2.*direction).rgb+texture(image,uv+2.*direction).rgb;
   frag=vec4(color/16.,1.);
+}`;
+export const glowExtractShader = header + `
+uniform float range;
+uniform float warmth;
+void main(){
+  vec3 src=linearize(texture(image,uv).rgb);
+  float y=lum(src);
+  float lo=mix(.56,.05,clamp(range/100.,0.,1.));
+  float hi=min(1.,lo+.30);
+  float w=smoothstep(lo,hi,y);
+  float t=clamp(warmth/100.,-1.,1.);
+  vec3 cool=vec3(.04,.55,1.);
+  vec3 warm=vec3(1.,.58,.15);
+  vec3 tint=t<0.?mix(vec3(1.),cool,-t):mix(vec3(1.),warm,t);
+  vec3 glowColor=mix(src,vec3(y)*tint,abs(t)*.9+.1);
+  frag=vec4(encode(clamp(glowColor*w,vec3(0.),vec3(1.))),1.);
+}`;
+export const glowStreakShader = header + `
+uniform vec2 stepDir;
+uniform float decay;
+uniform float gain;
+void main(){
+  vec3 acc=vec3(0.);
+  float norm=0.;
+  for(int i=-20;i<=20;i++){
+    float w=exp(-abs(float(i))/decay);
+    acc+=linearize(texture(image,uv+stepDir*float(i)).rgb)*w;
+    norm+=w;
+  }
+  vec3 outLin=acc/max(1.,norm)*gain;
+  frag=vec4(encode(clamp(outLin,vec3(0.),vec3(1.))),1.);
 }`;
 export const bands=['Red','Orange','Yellow','Green','Aqua','Blue','Purple','Magenta'];
 // Columns are the rotated linear RGB primaries. Rotate about the neutral axis

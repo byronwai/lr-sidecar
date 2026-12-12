@@ -288,7 +288,7 @@ async function compile(message){
     let out,
     face;
     if(group.kind==='globals'){
-      out=enabled?pipeline.globals(source,settings.globals,arw.whiteBalance):pipeline.target();
+      out=enabled?pipeline.globals(source,settings.globals,arw.whiteBalance,settings.orientation||arw.orientation):pipeline.target();
       if(!enabled)pipeline.draw(pipeline.copy,out,{}, {
         image:source
       });
@@ -296,13 +296,13 @@ async function compile(message){
     }
     else if(group.kind==='remove'){
       for(const area of settings.remove){
-        const result=pipeline.patch(source,area,rasters);
+        const result=pipeline.patch(source,area,rasters,lensDistort);
         if(out&&out!==previous)pipeline.release(out);
         out=result.out;
         source=out.texture;
         send('log',{
           job,
-          message:`Remove colour match (linear moments): gain ${result.stats.gain.map(x=>x.toFixed(3)).join(', ')}. pm_remap_info preserved, not interpreted.`
+          message:`Remove colour match (linear gain${result.remap.hasRemap?' + pm_remap_info':''}${lensDistort?' + lens warp':''}): gain ${result.stats.gain.map(x=>x.toFixed(3)).join(', ')}.`
         });
       }
       if(!out) {
@@ -343,7 +343,7 @@ async function compile(message){
         });
         pipeline.release(maskUnion);
         maskUnion=next;
-        const rendered=enabled&&c.CorrectionActive!==false?pipeline.correction(source,c,mask):pipeline.target();
+        const rendered=enabled&&c.CorrectionActive!==false?pipeline.correction(source,c,mask,settings.globals,settings.orientation||arw.orientation):pipeline.target();
         if(!enabled||c.CorrectionActive===false)pipeline.draw(pipeline.copy,rendered,{}, {
           image:source
         });
